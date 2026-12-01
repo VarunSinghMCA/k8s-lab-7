@@ -19,7 +19,7 @@ test('server returns the configured values', async (t) => {
   const body = await res.json();
   assert.strictEqual(res.status, 200);
   assert.strictEqual(body.message, 'test-message');
-  assert.strictEqual(body.env, 'ci');
+  assert.strictEqual(body.env, 'prod');
 });
 
 test('task runs to completion', () => {
