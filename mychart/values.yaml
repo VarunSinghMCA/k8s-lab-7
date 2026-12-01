@@ -1,0 +1,11 @@
+replicaCount: 2
+image:
+  repository: k8s-lab
+  tag: "1.0"
+config:
+  appEnv: production
+  appMessage: Hello from Helm
+secret:
+  apiKey: change-me
+cron:
+  schedule: "*/1 * * * *"

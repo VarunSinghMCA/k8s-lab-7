@@ -1,0 +1,105 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+      - name: Unit tests
+        run: docker build --target test ./app
+      - name: Lint chart
+        run: helm lint ./mychart
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set image name (GHCR needs lowercase)
+        id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/k8s-lab" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: docker build --provenance=false -t "$IMAGE:$GITHUB_SHA" ./app
+      - name: Smoke test
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          docker run -d --name smoke "$IMAGE:$GITHUB_SHA"
+          sleep 3
+          docker exec smoke wget -qO- http://127.0.0.1:3000
+      - name: Push image to GHCR
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+      - name: Create a Kubernetes cluster (kind)
+        uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: ci
+      - name: Pull image and load it into the cluster
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE:$GITHUB_SHA"
+          kind load docker-image "$IMAGE:$GITHUB_SHA" --name ci
+      - name: Deploy with Helm
+        env:
+          API_KEY: ${{ secrets.API_KEY || 'demo-key-ci' }}
+        run: |
+          helm upgrade --install cicd ./mychart \
+            --namespace cicd --create-namespace \
+            --set-string image.repository="$IMAGE" \
+            --set-string image.tag="$GITHUB_SHA" \
+            --set-string config.appMessage="GitHub Actions run $GITHUB_RUN_NUMBER" \
+            --set-string secret.apiKey="$API_KEY" \
+            --wait --rollback-on-failure --timeout 3m
+      - name: Verify deployment
+        run: |
+          kubectl -n cicd rollout status deploy/cicd-web --timeout=60s
+          kubectl -n cicd get deploy,svc,cm,secret,job,cronjob,pods
+          kubectl -n cicd exec deploy/cicd-web -- wget -qO- http://cicd-web | grep "GitHub Actions run $GITHUB_RUN_NUMBER"
+          kubectl -n cicd logs job/cicd-init-job
+      - name: Show diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n cicd get pods
+          kubectl -n cicd describe pods
+          kubectl -n cicd get events --sort-by=.lastTimestamp
